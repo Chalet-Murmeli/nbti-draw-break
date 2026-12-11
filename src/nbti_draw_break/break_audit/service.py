@@ -183,6 +183,9 @@ class BreakAuditService:
             for q in quarantined[:limit]
         )
 
+        handovers = self._store.list_handover_audit(limit=limit)
+        pending_ids = tuple(sorted(h["spool_id"] for h in handovers if h["pending_review"]))
+
         return StoreAuditSnapshot(
             active_schedule_version=sched.version,
             active_step_index=ckpt.step_index,
@@ -195,4 +198,6 @@ class BreakAuditService:
             quarantined_pass_total=len(quarantined),
             recent_commits=recent_commits,
             recent_quarantined=recent_quarantined,
+            pending_review_spool_ids=pending_ids,
+            handovers=tuple(handovers),
         )

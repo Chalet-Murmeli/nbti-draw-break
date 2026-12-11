@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 from nbti_draw_break.break_audit import BreakAuditService
 from nbti_draw_break.draw_accum import DrawAccumError, DrawAccumService
 from nbti_draw_break.filament_gate import FilamentGateService
+from nbti_draw_break.handover_gate import HandoverGateError, HandoverGateService
 from nbti_draw_break.pass_ingest import PassIngestError, PassIngestService, PassWindowPolicy
 from nbti_draw_break.spool_store import (
     IdempotencyMismatchError,
@@ -29,6 +30,11 @@ REGISTERED_ROUTES: tuple[str, ...] = (
     "GET /api/wire/schedules",
     "POST /api/wire/rollback",
     "GET /api/wire/audit",
+    "POST /api/wire/handover/expectation",
+    "POST /api/wire/handover/release",
+    "POST /api/wire/handover/review",
+    "GET /api/wire/handover",
+    "GET /api/wire/handover/release",
 )
 
 
@@ -43,6 +49,7 @@ class WireHttpApp:
         self.fold = StrandFoldService()
         self.accum = DrawAccumService(self.store, self.fold)
         self.audit = BreakAuditService(self.store)
+        self.handover = HandoverGateService(self.store)
 
     def close(self) -> None:
         self.store.close()
@@ -67,10 +74,24 @@ class WireHttpApp:
             if verb == "GET" and path == "/api/wire/audit":
                 limit = max(1, min(200, int(query.get("limit", ["25"])[0])))
                 return HTTPStatus.OK, self.audit.build_store_audit_snapshot(limit=limit).to_dict()
+            if verb == "POST" and path == "/api/wire/handover/expectation":
+                return self._handle_post_handover_expectation(payload)
+            if verb == "POST" and path == "/api/wire/handover/release":
+                return self._handle_post_handover_release(payload)
+            if verb == "POST" and path == "/api/wire/handover/review":
+                return self._handle_post_handover_review(payload)
+            if verb == "GET" and path == "/api/wire/handover":
+                limit = max(1, min(500, int(query.get("limit", ["100"])[0])))
+                return HTTPStatus.OK, {"handovers": self.store.list_handover_audit(limit=limit)}
+            if verb == "GET" and path == "/api/wire/handover/release":
+                spool_id = query.get("spool_id", [""])[0].strip()
+                if not spool_id:
+                    raise HandoverGateError("'spool_id' query parameter is required")
+                return self._handle_get_handover_release(spool_id)
             return HTTPStatus.NOT_FOUND, {"error": f"route not found: {verb} {path}"}
         except (ScheduleConflictError, IdempotencyMismatchError) as exc:
             return HTTPStatus.CONFLICT, {"error": str(exc), "error_type": type(exc).__name__}
-        except (PassIngestError, WireScaleError, StrandFoldError, DrawAccumError, SpoolStoreError, ValueError) as exc:
+        except (PassIngestError, WireScaleError, StrandFoldError, DrawAccumError, HandoverGateError, SpoolStoreError, ValueError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc), "error_type": type(exc).__name__}
 
     def _handle_healthz(self) -> tuple[int, dict[str, Any]]:
@@ -118,6 +139,9 @@ class WireHttpApp:
         arb = self.gate.arbitrate_thresholds(all_gated, schedule.max_break_threshold)
         res = self.accum.apply_and_commit(commit_id, manifest.batch_digest, gated_slices, expected_version=exp_v, expected_step=exp_s)
         audit_report = self.audit.reconcile_batch(res, all_gated)
+        # Durable observation record: coverage/release auditing must be able to
+        # name the exact die pass that was missing at any point in time.
+        self.handover.ingest_and_record([tp.record for tp in all_tagged], commit_id=commit_id)
         return HTTPStatus.OK, {
             "commit_id": res.commit_id, "replayed": res.commit_outcome.replayed,
             "batch_digest": manifest.batch_digest, "dropped_window_count": manifest.dropped_window_count,
@@ -148,6 +172,80 @@ class WireHttpApp:
                 "restored_checkpoint": out.restored_checkpoint.to_dict(),
             }
         raise SpoolStoreError("rollback request requires 'target_version' or 'retract_spool_id'")
+
+    def _handle_post_handover_expectation(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        spool_id = str(payload.get("spool_id") or "").strip()
+        if not spool_id:
+            raise HandoverGateError("'spool_id' must be a non-empty string")
+        exp = self.store.declare_spool_expectation(
+            spool_id,
+            expected_pass_count=int(payload["expected_pass_count"]) if payload.get("expected_pass_count") is not None else None,
+            expected_pass_numbers=payload.get("expected_pass_numbers"),
+            declared_by=str(payload.get("declared_by") or "operator"),
+            deadline_ts=int(payload["deadline_ts"]) if payload.get("deadline_ts") is not None else None,
+        )
+        return HTTPStatus.OK, {"action": "declare_expectation", "expectation": exp.to_dict()}
+
+    def _handle_post_handover_release(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_passes = payload.get("passes")
+        commit_id = str(payload.get("commit_id") or "").strip()
+        spool_ids = payload.get("spool_ids")
+        if raw_passes is not None:
+            if not isinstance(raw_passes, list) or not raw_passes:
+                raise HandoverGateError("'passes' must be a non-empty list when provided")
+            manifest = self.ingest.ingest_batch(raw_passes, micro_batch_size=len(raw_passes) or 1)
+            records = [tp.record for sl in manifest.slices for tp in sl.passes]
+            self.handover.ingest_and_record(records, commit_id=commit_id)
+            target_ids = sorted({r.spool_id for r in records})
+        elif spool_ids:
+            target_ids = sorted({str(s) for s in spool_ids})
+        else:
+            target_ids = self.store.list_observed_spool_ids()
+        if not target_ids:
+            raise HandoverGateError("no spools to release; supply 'passes' or 'spool_ids'")
+        force = bool(payload.get("force_decision", False))
+        out = self.handover.compile_spools(
+            target_ids,
+            now_ts=int(payload["now_ts"]) if payload.get("now_ts") is not None else None,
+            force_decision=force,
+            publish=bool(payload.get("publish", True)),
+            require_clean_review=bool(payload.get("require_clean_review", True)),
+        )
+        return HTTPStatus.OK, {"action": "compile_release", **out.to_dict()}
+
+    def _handle_post_handover_review(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        spool_id = str(payload.get("spool_id") or "").strip()
+        if not spool_id:
+            raise HandoverGateError("'spool_id' must be a non-empty string")
+        action = str(payload.get("action") or "defer").strip()
+        if action == "defer":
+            event = self.handover.defer_spool_review(
+                spool_id, str(payload.get("reason") or "manual_review"),
+                detail=dict(payload.get("detail") or {}),
+                review_required_by=str(payload.get("review_required_by") or ""),
+                review_deadline_ts=int(payload["review_deadline_ts"]) if payload.get("review_deadline_ts") is not None else None,
+            )
+            return HTTPStatus.OK, {"action": "defer_review", "event": event}
+        if action == "resolve":
+            resolved_by = str(payload.get("resolved_by") or "").strip()
+            if not resolved_by:
+                raise HandoverGateError("'resolved_by' is required to resolve pending review")
+            event = self.handover.resolve_spool_review(
+                spool_id, resolved_by, resolution=dict(payload.get("resolution") or {}),
+            )
+            return HTTPStatus.OK, {"action": "resolve_review", "event": event}
+        raise HandoverGateError("'action' must be 'defer' or 'resolve'")
+
+    def _handle_get_handover_release(self, spool_id: str) -> tuple[int, dict[str, Any]]:
+        releases = self.store.list_releases(spool_id)
+        state = self.store.get_handover_state(spool_id)
+        coverage = self.handover.compute_coverage(spool_id)
+        return HTTPStatus.OK, {
+            "spool_id": spool_id,
+            "coverage": coverage.to_dict(),
+            "state": state.to_dict(),
+            "releases": [r.to_dict() for r in releases],
+        }
 
 
 def create_http_server(

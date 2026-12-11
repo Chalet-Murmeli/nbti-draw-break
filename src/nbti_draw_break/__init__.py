@@ -3,6 +3,7 @@
 from nbti_draw_break.break_audit import BreakAuditService
 from nbti_draw_break.draw_accum import DrawAccumService
 from nbti_draw_break.filament_gate import FilamentGateService
+from nbti_draw_break.handover_gate import HandoverGateService
 from nbti_draw_break.pass_ingest import DrawingPassRecord, PassIngestService
 from nbti_draw_break.spool_store import SpoolStoreService
 from nbti_draw_break.strand_fold import StrandFoldService
@@ -16,6 +17,7 @@ __all__ = [
     "DrawAccumService",
     "DrawingPassRecord",
     "FilamentGateService",
+    "HandoverGateService",
     "PassIngestService",
     "SpoolStoreService",
     "StrandFoldService",

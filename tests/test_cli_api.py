@@ -147,3 +147,126 @@ class TestCliAndApi(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHandoverHttpRoutes(unittest.TestCase):
+    def _passes(self, count: int, spool_prefix: str = "SP-HO") -> list[dict]:
+        recs = WireProbeService().generate_synthetic_passes(
+            count=count, seed=909, spool_prefix=spool_prefix,
+            include_sentinels=False, include_necking=False,
+        )
+        return [r.to_dict() for r in recs]
+
+    def test_handover_expectation_release_and_audit(self) -> None:
+        app = WireHttpApp(":memory:")
+        try:
+            passes = self._passes(8)
+            spool_id = passes[0]["spool_id"]
+            expected_by_spool: dict[str, int] = {}
+            for p in passes:
+                expected_by_spool[p["spool_id"]] = expected_by_spool.get(p["spool_id"], 0) + 1
+            for sid, count in expected_by_spool.items():
+                code, _ = app.dispatch(
+                    "POST", "/api/wire/handover/expectation",
+                    {"spool_id": sid, "expected_pass_count": count},
+                )
+                self.assertEqual(code, 200)
+
+            code, resp = app.dispatch(
+                "POST", "/api/wire/handover/release", {"passes": passes, "commit_id": "ho-1"},
+            )
+            self.assertEqual(code, 200)
+            decisions = {o["spool_id"]: o["decision"] for o in resp["outcomes"]}
+            self.assertEqual(decisions.get(spool_id), "RELEASE")
+
+            code, detail = app.dispatch("GET", f"/api/wire/handover/release?spool_id={spool_id}")
+            self.assertEqual(code, 200)
+            self.assertEqual(detail["state"]["status"], "RELEASED")
+            self.assertEqual(len(detail["releases"]), 1)
+
+            code, audit = app.dispatch("GET", "/api/wire/audit?limit=10")
+            self.assertEqual(code, 200)
+            self.assertIn("handovers", audit)
+        finally:
+            app.close()
+
+    def test_handover_missing_pass_surfaces_in_audit(self) -> None:
+        app = WireHttpApp(":memory:")
+        try:
+            passes = self._passes(6, spool_prefix="SP-GAP")
+            spool_id = passes[0]["spool_id"]
+            app.dispatch(
+                "POST", "/api/wire/handover/expectation",
+                {"spool_id": spool_id, "expected_pass_count": 8},
+            )
+            code, resp = app.dispatch(
+                "POST", "/api/wire/handover/release",
+                {"passes": passes, "force_decision": True, "commit_id": "ho-gap"},
+            )
+            self.assertEqual(code, 200)
+            outcome = next(o for o in resp["outcomes"] if o["spool_id"] == spool_id)
+            self.assertEqual(outcome["decision"], "RELEASE")
+            self.assertTrue(resp["missing_pass_index"][spool_id])
+
+            code, audit = app.dispatch("GET", "/api/wire/audit?limit=10")
+            entry = next(h for h in audit["handovers"] if h["spool_id"] == spool_id)
+            self.assertTrue(entry["current_release"]["missing_passes"])
+        finally:
+            app.close()
+
+    def test_handover_review_blocks_release(self) -> None:
+        app = WireHttpApp(":memory:")
+        try:
+            passes = self._passes(5, spool_prefix="SP-RV")
+            spool_id = passes[0]["spool_id"]
+            counts: dict[str, int] = {}
+            for p in passes:
+                counts[p["spool_id"]] = counts.get(p["spool_id"], 0) + 1
+            for sid, count in counts.items():
+                app.dispatch(
+                    "POST", "/api/wire/handover/expectation",
+                    {"spool_id": sid, "expected_pass_count": count},
+                )
+            app.dispatch("POST", "/api/wire/handover/review", {"spool_id": spool_id, "reason": "hold"})
+            code, resp = app.dispatch(
+                "POST", "/api/wire/handover/release", {"passes": passes, "publish": False},
+            )
+            outcome = next(o for o in resp["outcomes"] if o["spool_id"] == spool_id)
+            self.assertEqual(outcome["decision"], "WAIT")
+            self.assertTrue(outcome["pending_review"])
+
+            code, resolved = app.dispatch(
+                "POST", "/api/wire/handover/review",
+                {"spool_id": spool_id, "action": "resolve", "resolved_by": "qa"},
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(resolved["event"]["resolved"])
+        finally:
+            app.close()
+
+
+class TestHandoverIntegrationWithCommit(unittest.TestCase):
+    def test_spool_submission_records_observations_for_audit(self) -> None:
+        app = WireHttpApp(":memory:")
+        try:
+            passes = WireProbeService().generate_synthetic_passes(
+                count=6, seed=321, spool_prefix="SP-SUB",
+                include_sentinels=False, include_necking=False,
+            )
+            payload = [r.to_dict() for r in passes]
+            spool_id = payload[0]["spool_id"]
+            expected = sum(1 for p in payload if p["spool_id"] == spool_id)
+            app.dispatch(
+                "POST", "/api/wire/handover/expectation",
+                {"spool_id": spool_id, "expected_pass_count": expected + 2},
+            )
+            code, _ = app.dispatch(
+                "POST", "/api/wire/spools", {"commit_id": "sub-1", "passes": payload},
+            )
+            self.assertEqual(code, 200)
+            code, detail = app.dispatch("GET", f"/api/wire/handover/release?spool_id={spool_id}")
+            self.assertEqual(code, 200)
+            self.assertGreater(detail["coverage"]["observed_count"], 0)
+            self.assertTrue(detail["coverage"]["missing_die_passes"])
+        finally:
+            app.close()

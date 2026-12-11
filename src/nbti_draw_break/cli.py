@@ -11,6 +11,7 @@ from typing import Any, Sequence
 from nbti_draw_break.break_audit import BreakAuditService
 from nbti_draw_break.draw_accum import DrawAccumService
 from nbti_draw_break.filament_gate import FilamentGateService
+from nbti_draw_break.handover_gate import HandoverGateService, HandoverProbeService
 from nbti_draw_break.http_api import create_http_server
 from nbti_draw_break.pass_ingest import PassIngestService
 from nbti_draw_break.spool_store import SpoolStoreService
@@ -36,6 +37,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fault = sub.add_parser("fault-replay", help="Replay concurrent rollback, optimistic lock, and retraction")
     p_fault.add_argument("--db", default=None, help="Optional SQLite file path for WAL replay")
+
+    p_handover = sub.add_parser(
+        "handover", help="Run handover coverage, rising-tension, late-data, and pending-review rehearsal",
+    )
+    p_handover.add_argument("--bench", action="store_true", help="Include a bounded-memory handover benchmark")
+    p_handover.add_argument("--spools", type=int, default=20, help="Benchmark spool count")
+    p_handover.add_argument("--passes-per-spool", type=int, default=20, help="Benchmark passes per spool")
 
     p_serve = sub.add_parser("serve", help="Start standard-library HTTP service")
     p_serve.add_argument("--host", default=os.environ.get("NBTI_HOST", "127.0.0.1"))
@@ -95,6 +103,21 @@ def run_demo(items: int = 48, db_path: str = ":memory:") -> dict[str, Any]:
         store.close()
 
 
+def run_handover_rehearsal(
+    include_bench: bool = False, spools: int = 20, passes_per_spool: int = 20,
+) -> dict[str, Any]:
+    probe = HandoverProbeService()
+    report = probe.run_rehearsal()
+    payload: dict[str, Any] = {
+        "command": "handover", **report.to_dict(), "all_verified": report.all_verified,
+    }
+    if include_bench:
+        bench = probe.run_benchmark(spools=spools, passes_per_spool=passes_per_spool)
+        payload["benchmark"] = bench.to_dict()
+        payload["all_verified"] = report.all_verified and bench.bounded_memory_ok and bench.all_decisions_identical
+    return payload
+
+
 def run_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, Any]]:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -117,6 +140,12 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, Any]]:
             and report.retraction_exact_verified
         )
         return (0 if ok else 1), {"command": "fault-replay", **report.to_dict()}
+
+    if args.command == "handover":
+        payload = run_handover_rehearsal(
+            include_bench=args.bench, spools=args.spools, passes_per_spool=args.passes_per_spool,
+        )
+        return (0 if payload["all_verified"] else 1), payload
 
     if args.command == "serve":
         server, app = create_http_server(host=args.host, port=args.port, db_path=args.db)

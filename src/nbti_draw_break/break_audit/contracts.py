@@ -74,9 +74,13 @@ class StoreAuditSnapshot:
     quarantined_pass_total: int
     recent_commits: tuple[dict[str, Any], ...]
     recent_quarantined: tuple[dict[str, Any], ...]
+    pending_review_spool_ids: tuple[str, ...] = ()
+    handovers: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["recent_commits"] = list(self.recent_commits)
         data["recent_quarantined"] = list(self.recent_quarantined)
+        data["pending_review_spool_ids"] = list(self.pending_review_spool_ids)
+        data["handovers"] = list(self.handovers)
         return data

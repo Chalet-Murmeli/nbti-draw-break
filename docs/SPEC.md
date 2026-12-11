@@ -88,6 +88,36 @@
 - `risk_score REAL NOT NULL`
 - `created_ts INTEGER NOT NULL`
 
+## 3.5 交盘放行表结构
+
+除上述核心表外，交盘放行子系统额外维护 5 张 WAL 表，保证覆盖度、签发结论与待复核状态在进程重启后仍然可查：
+
+### 3.5.1 `spool_pass_observations`
+持久化物理道次观测，主键为 `(spool_id, die_pass_no, pass_ts, payload_digest)`，天然幂等去重：
+- `is_dummy INTEGER NOT NULL`
+- `payload_json TEXT NOT NULL`（规范化 JSON，含全部 12 字段）
+- `payload_digest TEXT NOT NULL`（`payload_json` 的 SHA-256）
+- `commit_id TEXT NOT NULL`、`created_ts INTEGER NOT NULL`
+
+### 3.5.2 `spool_expectations`
+声明线盘计划道次覆盖：`spool_id TEXT PRIMARY KEY`、`expected_pass_count INTEGER`、`expected_pass_numbers_json TEXT`、`declared_by TEXT`、`updated_ts INTEGER`、`deadline_ts INTEGER`（可选完成截止时间）。
+
+### 3.5.3 `spool_releases`
+不可变放行结论：`release_id TEXT PRIMARY KEY`、`spool_id TEXT`、`revision INTEGER`（`UNIQUE (spool_id, revision)`）、`decision TEXT`（`RELEASE` / `REJECT` / `WAIT`）、`signed INTEGER`、`payload_json`、`payload_digest`、`data_digest`、`missing_passes_json`、`warnings_json`、`signature`、`key_id`、`policy_version`、`created_ts`。只有 `RELEASE` 行 `signed=1` 且永不改写；后续若观测数据摘要漂移，不更新该行，仅登记待复核事件。
+
+### 3.5.4 `spool_handover_state`
+每线盘当前交盘状态：`spool_id TEXT PRIMARY KEY`、`current_release_id`、`status`、`pending_review INTEGER`、`pending_reason`、`pending_since_ts`、`updated_ts`。
+
+### 3.5.5 `spool_review_events`
+复核事件流：`id INTEGER PRIMARY KEY AUTOINCREMENT`、`spool_id`、`reason`、`detail_json`、`created_ts`、`resolved INTEGER`、`resolved_by`、`resolved_ts`、`resolution_json`。
+
+## 3.6 交盘放行判定规范
+
+- **覆盖度规范化**：对每个 `die_pass_no`，按 `(is_dummy 升序, pass_ts 升序, payload_digest 升序)` 选唯一胜者；同一键的多个不同 payload 记为冲突道次。`data_digest` 覆盖全部去重观测行，因此新增或冲突数据必改变摘要，而重复投递不改变摘要。
+- **放行判定**：`WAIT`（挂起等待，默认）→ 数据齐备且无风险预警时 `RELEASE`；`REJECT` 于内部空洞（低于已观测最高道次的缺失）、冲突重复、`hold` 级连升张力、预警数超限、空观测。缺测仅在未到截止时间且未强制裁决时挂起；到达截止 / 强制裁决后由风险规则裁定，无风险预警可放行，并需在审计中显式记录缺失道次号。
+- **签发不可变**：`RELEASE` 结论连同 `data_digest` 与 HMAC 签名写入 `spool_releases`；迟到数据只能登记 `late_data_after_signed_release` 待复核事件，不得改写已签发结论。
+- **待复核隔离**：`pending_review=1` 的线盘在发布事务内二次校验，任何并发或中断恢复路径都不得将其自动放行，只有显式 `resolve`（须提供复核人）后才可再次放行。
+
 ## 4. CLI 命令规范
 
 入口模块：`python3 -m nbti_draw_break.cli`
@@ -97,6 +127,7 @@
 | `demo` | `--db`（可选，默认内存） | 五模式一致性核验摘要、更新后权重、张力补偿量与对账裁决 |
 | `bench` | `--items`（默认 600）、`--batches`（默认 30） | 耗时、吞吐率、`tracemalloc` 峰值与常驻内存、线性度检查结果 |
 | `fault-replay` | `--db`（可选，默认临时目录） | 并发乐观锁冲突拦截数、回滚后零脏状态核验、迟到线盘撤回恢复精度 |
+| `handover` | `--bench`、`--spools`（默认 20）、`--passes-per-spool`（默认 20） | 交盘放行演练摘要（分片不变、连升张力、缺测裁决、迟到数据、待复核隔离）与可选有界内存基准 |
 | `serve` | `--host`（默认 `127.0.0.1`）、`--port`（默认 `18487`）、`--db` | 启动多线程 HTTP 服务 |
 
 ## 5. HTTP API 规范
@@ -108,4 +139,9 @@
 - `POST /api/wire/spools` -> 请求体含 `commit_id`、`expected_version`（可选）、`micro_batch_size`（可选）、`window_min_ts`、`window_max_ts`、`passes`（道次列表）；返回 `200 OK`（更新结果与对账摘要）或 `409 Conflict`（乐观锁版本冲突 / 幂等摘要冲突）或 `400 Bad Request`（参数校验错误）。
 - `GET /api/wire/schedules` -> 返回全部 `die_schedules` 列表与当前激活 `wire_checkpoint`。
 - `POST /api/wire/rollback` -> 请求体支持 `target_version`（配模回滚）或 `retract_spool_id`（迟到线盘撤回）；返回 `200 OK` 及恢复后的检查点信息。
-- `GET /api/wire/audit` -> 返回最近提交历史、隔离道次统计及暂扣线盘评估报告。
+- `GET /api/wire/audit` -> 返回最近提交历史、隔离道次统计、暂扣线盘评估报告、待复核线盘清单及各线盘交盘状态。另含交盘路由：
+  - `POST /api/wire/handover/expectation` -> 请求体 `spool_id`、`expected_pass_count` 或 `expected_pass_numbers`、可选 `deadline_ts`，返回计划覆盖声明。
+  - `POST /api/wire/handover/release` -> 请求体可含 `passes`（再生效观测）、`spool_ids`、`commit_id`、`force_decision`、`publish`，返回每线盘裁决、缺测道次索引与放行结论。
+  - `POST /api/wire/handover/review` -> 请求体 `spool_id` + `action`（`defer` / `resolve`），`defer` 置待复核，`resolve` 须带 `resolved_by`。
+  - `GET /api/wire/handover` -> 列出全部线盘交盘状态与签发结论。
+  - `GET /api/wire/handover/release?spool_id=...` -> 查询单线盘覆盖度、状态与历次放行结论。
